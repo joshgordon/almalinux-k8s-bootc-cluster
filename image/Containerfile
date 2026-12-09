@@ -100,6 +100,19 @@ COPY image/bootc-first-boot-upgrade.service /usr/lib/systemd/system/bootc-first-
 RUN chmod 0755 /usr/libexec/bootc-first-boot-upgrade && \
   systemctl enable bootc-first-boot-upgrade.service
 
+# Kubernetes upgrades: run by system-upgrade-controller from this image, and
+# at boot on control plane nodes for patch releases. See the README.
+COPY image/k8s-node-upgrade /usr/libexec/k8s-node-upgrade
+COPY image/k8s-control-plane-patch.service /usr/lib/systemd/system/k8s-control-plane-patch.service
+# nsenter (util-linux) runs the script's commands on the host from the pod.
+RUN dnf install -y util-linux && \
+  dnf clean all && rm -rf /var/cache/dnf /var/log/dnf* /var/log/hawkey.log /var/lib/dnf && \
+  for c in nsenter systemd-run python3 curl kubeadm kubectl; do \
+    command -v "$c" >/dev/null || { echo "k8s-node-upgrade needs $c"; exit 1; }; \
+  done && \
+  chmod 0755 /usr/libexec/k8s-node-upgrade && \
+  systemctl enable k8s-control-plane-patch.service
+
 # Install cilium
 RUN curl -L --fail --remote-name-all https://github.com/cilium/cilium-cli/releases/download/${CILIUM_CLI_VERSION}/cilium-linux-${TARGETARCH}.tar.gz{,.sha256sum} && \
   sha256sum --check cilium-linux-${TARGETARCH}.tar.gz.sha256sum && \

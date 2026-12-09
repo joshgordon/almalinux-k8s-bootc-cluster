@@ -1,0 +1,15 @@
+[Unit]
+Description=Upgrade the Kubernetes control plane to this image's patch release
+Documentation=https://github.com/joshgordon/almalinux-k8s-bootc-cluster#patch-upgrades
+Wants=network-online.target
+After=network-online.target kubelet.service containerd.service
+ConditionPathExists=/etc/kubernetes/manifests/kube-apiserver.yaml
+
+[Service]
+# exec, not oneshot, so boot doesn't wait on it: it waits for the API server,
+# and maybe for Kured's lock, before it does anything.
+Type=exec
+ExecStart=/usr/libexec/k8s-node-upgrade boot
+
+[Install]
+WantedBy=multi-user.target
