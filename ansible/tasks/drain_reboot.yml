@@ -1,0 +1,35 @@
+---
+# Drains this node and reboots it into its staged image, if it has one, then
+# waits for it to come back Ready. kubectl runs on another control plane node,
+# so it works while this one is down. Doesn't uncordon: the caller does that
+# once the node is fully back.
+- name: Check for a staged image
+  ansible.builtin.command: bootc status --format=json
+  register: bootc_before_reboot
+  changed_when: false
+
+- name: Drain and reboot
+  when: (bootc_before_reboot.stdout | from_json).status.staged is not none
+  block:
+    - name: Drain the node
+      ansible.builtin.command: "{{ kubectl }} drain {{ k8s_node_name }} {{ drain_args }}"
+      delegate_to: "{{ kubectl_host }}"
+      changed_when: true
+
+    - name: Reboot into the staged image
+      ansible.builtin.reboot:
+        reboot_timeout: "{{ node_reboot_timeout }}"
+
+- name: Wait for the node to be Ready
+  ansible.builtin.command: >-
+    {{ kubectl }} wait --for=condition=Ready node/{{ k8s_node_name }} --timeout=10m
+  delegate_to: "{{ kubectl_host }}"
+  changed_when: false
+
+- name: Wait for Cilium on the node
+  ansible.builtin.command: >-
+    {{ kubectl }} -n kube-system wait pod -l k8s-app=cilium
+    --field-selector spec.nodeName={{ k8s_node_name }}
+    --for=condition=Ready --timeout=10m
+  delegate_to: "{{ kubectl_host }}"
+  changed_when: false

@@ -1,0 +1,35 @@
+---
+# Waits until this control plane node's API server is ready and back in the
+# kube-apiserver-lb Service, so the next node isn't taken down while this one
+# still isn't taking traffic.
+- name: Wait for the API server to be ready
+  ansible.builtin.uri:
+    url: https://127.0.0.1:6443/readyz
+    validate_certs: false
+  register: readyz
+  until: readyz.status == 200
+  retries: 60
+  delay: 5
+
+- name: Read the API server manifest
+  ansible.builtin.slurp:
+    src: /etc/kubernetes/manifests/kube-apiserver.yaml
+  register: apiserver_manifest
+
+- name: Wait for the load balancer to use the API server again
+  ansible.builtin.command: >-
+    {{ kubectl }} -n kube-system get endpointslices
+    -l kubernetes.io/service-name=kube-apiserver-lb -o json
+  register: apiserver_endpoints
+  until: >-
+    apiserver_address in ((apiserver_endpoints.stdout | from_json)['items']
+      | map(attribute='endpoints') | flatten
+      | selectattr('conditions.ready', 'defined') | selectattr('conditions.ready')
+      | map(attribute='addresses') | flatten)
+  retries: 60
+  delay: 2
+  changed_when: false
+  vars:
+    endpoint_annotation: kubeadm.kubernetes.io/kube-apiserver.advertise-address.endpoint
+    apiserver_address: >-
+      {{ (apiserver_manifest.content | b64decode | from_yaml).metadata.annotations[endpoint_annotation].rsplit(':', 1)[0] }}

@@ -1,5 +1,9 @@
 all:
   vars:
+    # Kubernetes minor version the nodes run. Nodes follow the image tagged
+    # k8s-<this>; change it and run upgrade_cluster.yml to upgrade. Keep it
+    # quoted, or 1.40 becomes 1.4.
+    k8s_minor: "1.36"
     control_plane_vip: "10.3.14.126"
     jwt_issuer_url: "https://auth.joshgordon.app/application/o/k8s/"
     jwt_issuer_aud: "snOPrn5W0to2UaNULmoeSRbWHpMi4FJt0vz3lzSW"

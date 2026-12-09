@@ -19,6 +19,8 @@ ghcr.io/joshgordon/almalinux-k8s-bootc-cluster:latest
 | `image/Containerfile` | The node image |
 | `image/*.conf`, `image/*.service`, `image/kubernetes.repo` | Files copied into the image |
 | `ansible/bootstrap_bootc_cluster.yml` | Switches hosts to the image and builds the cluster |
+| `image/k8s-node-upgrade`, `image/k8s-control-plane-patch.service` | Kubernetes upgrades (see [Upgrading Kubernetes](#upgrading-kubernetes)) |
+| `ansible/upgrade_cluster.yml` | Rolling upgrades from Ansible, without SUC |
 | `ansible/inventories/prod.yml` | Hosts, groups and the control plane VIP |
 | `.github/workflows/build.yml` | Builds, publishes and signs the image |
 | `.github/workflows/disk-images.yml` | Builds a qcow2 VM disk and an installer ISO from the image |
@@ -87,7 +89,8 @@ day at 06:00 UTC, and on demand.
    pull request's ref for PRs), and signs it with cosign if the
    `SIGNING_SECRET` repository secret is set. See [Signing](#signing).
 5. On `main` only, tags it `:latest`, `:10`, the AlmaLinux minor version
-   (e.g. `:10.2`), and the image version.
+   (e.g. `:10.2`), the image version, and the Kubernetes minor version
+   (e.g. `:k8s-1.36`), which is the tag nodes follow.
 
 The daily run picks up package updates in the base images even when nothing in
 this repo has changed.
@@ -199,6 +202,8 @@ There are two ways to get hosts ready for the playbook:
 `ansible/inventories/prod.yml` defines:
 
 - `control_plane_vip`: the address clients use for the Kubernetes API.
+- `k8s_minor`: the Kubernetes minor version, which picks the node image tag
+  (`k8s-<k8s_minor>`). Keep it quoted.
 - `k8s_control_plane`: the control plane nodes. The first one listed
   initializes the cluster.
 - `k8s_workers`: the worker nodes.
@@ -213,8 +218,10 @@ ansible-playbook -i inventories/prod.yml bootstrap_bootc_cluster.yml
 The playbook runs these steps in order, and skips any step that's already
 done:
 
-1. **Switch every host to the image** with `bootc switch` and reboot the
-   hosts that changed.
+1. **Switch every new host to the image** with `bootc switch` and reboot the
+   hosts that changed. Hosts already in a cluster are left alone, since
+   rebooting them all at once would take the cluster down; use
+   `upgrade_cluster.yml` for those.
 2. **Initialize the first control plane node** with `kubeadm init`, without
    kube-proxy (Cilium replaces it). The VIP is added to that node's interface
    temporarily so `kubeadm` can reach the API through it before anything
@@ -244,14 +251,122 @@ run with `--limit`, include every control plane host or this lookup will fail.
 
 ## Day-2 operations
 
-- **OS and Kubernetes patch updates:** the nodes stage new images on their
-  own. Drain and reboot each node to apply them:
+### Image tags and updates
+
+CI tags every build of `main` with the Kubernetes minor version it carries
+(`k8s-1.36`, `k8s-1.37`, ...), and nodes follow that tag, not `:latest`. The
+system-upgrade-controller Plans' version picks the tag (or, with the
+playbook, the inventory's `k8s_minor`). Within a tag, nodes keep staging new
+builds on their own (OS updates and Kubernetes patch releases of the
+kubelet), and Kured or a manual drain and reboot applies them; the control
+plane catches up at boot (see [Patch upgrades](#patch-upgrades)). When Renovate
+bumps the Kubernetes minor on `main`, nothing reaches the nodes until you
+upgrade them: the old tag just stops getting new builds.
+
+- **Check what's staged:** `sudo bootc status`.
+- **Roll back:** `sudo bootc rollback`, then reboot.
+- **Apply staged updates by hand:**
   ```bash
   kubectl drain <node> --ignore-daemonsets --delete-emptydir-data
   ssh <node> sudo systemctl reboot
   kubectl uncordon <node>
   ```
-- **Check what's staged:** `sudo bootc status`.
-- **Roll back:** `sudo bootc rollback`, then reboot.
-- **Kubernetes minor upgrades:** a new `k8s_version` in the image only updates
-  the packages. You still need to run the normal `kubeadm upgrade` steps.
+
+### Upgrading Kubernetes
+
+Upgrades are run by
+[system-upgrade-controller](https://github.com/rancher/system-upgrade-controller)
+(SUC), with Plans kept in the Flux repo. The image carries everything the
+upgrade needs in `/usr/libexec/k8s-node-upgrade`.
+
+#### Minor upgrades
+
+Set the Plans' version to the next tag (`k8s-1.36` → `k8s-1.37`) and let it
+roll. There are two Plans:
+
+- **Control plane**, one node at a time.
+- **Workers**, one at a time. Their prepare step
+  (`k8s-node-upgrade wait-for-plan`) holds them until the control plane Plan
+  has finished the same version.
+
+SUC runs each node's job in a privileged pod whose image *is* the node image
+at the new tag, with the host's root at `/host`. The job
+(`k8s-node-upgrade job`):
+
+1. Takes Kured's lock, so Kured doesn't reboot anything else meanwhile.
+2. Drains the node.
+3. Runs the new image's `kubeadm` on the host: `kubeadm upgrade apply` on the
+   first control plane node (after an etcd snapshot to
+   `/var/lib/etcd/pre-upgrade-<version>.db`), `kubeadm upgrade node` on the
+   other control plane nodes and the workers. On control plane nodes it then
+   waits for the API server to be back in the `kube-apiserver-lb` Service.
+4. Runs `bootc switch --apply` to the new tag, which reboots the node.
+
+After the reboot SUC runs the job again. It sees the node is on the new image
+and minor, waits for the API server (control plane) and Cilium, releases
+Kured's lock and exits, and SUC uncordons the node and moves on.
+
+kubeadm runs before the reboot because it has to upgrade a node's control
+plane before that node's kubelet is upgraded, and the image carries both.
+Commands run on the host through `nsenter` and `systemd-run`, so they run as
+ordinary host services and finish even if the pod is killed.
+
+The job refuses to skip a minor or downgrade, refuses to upgrade a worker
+before the control plane, and stops if `kubeadm-config` doesn't have
+`proxy.disabled: true` (without it, kubeadm would install kube-proxy next to
+Cilium). Upgrade Cilium first if the running version doesn't support the new
+minor.
+
+#### Patch upgrades
+
+Nothing to do. Nodes stage new builds of their tag on their own, and Kured
+reboots them. That updates the kubelet but not the API server, etcd and the
+rest of the control plane, so on control plane nodes
+`k8s-control-plane-patch.service` (`k8s-node-upgrade boot`) runs at every
+boot:
+
+- If the booted image's `kubeadm` is a newer patch release than the cluster
+  (`kubernetesVersion` in `kubeadm-config`), it runs
+  `kubeadm upgrade apply` (after an etcd snapshot).
+- If only this node's control plane is behind the cluster, it runs
+  `kubeadm upgrade node`.
+- If they're different minors, it does nothing: that's SUC's job.
+
+It holds Kured's lock while kubeadm runs. Kured usually still holds the lock
+for the node's own reboot when the unit starts, and the unit takes it over
+from there, so no other node gets a turn in between. Running Kured with
+`--lock-release-delay` (a few minutes) makes sure of that.
+
+#### Settings
+
+Optional, in `/etc/k8s-node-upgrade.conf` on a node (shell variables):
+
+| Variable | Default |
+|---|---|
+| `DRAIN_TIMEOUT` | `15m` |
+| `ETCD_SNAPSHOT` | `true` |
+| `KURED_NAMESPACE`, `KURED_DAEMONSET` | the DaemonSet named `kured` |
+| `KURED_WAIT` | `7200` (seconds to wait for Kured's lock) |
+| `NODE_IMAGE_REPO` | `ghcr.io/joshgordon/almalinux-k8s-bootc-cluster` |
+
+If a job fails before its reboot, it releases Kured's lock; if it fails
+after, the lock stays until the job succeeds. To release it by hand:
+`kubectl -n kube-system annotate ds kured weave.works/kured-node-lock-`.
+
+#### Without SUC: the playbook
+
+`ansible/upgrade_cluster.yml` does the same steps from Ansible, for a cluster
+without SUC or when something needs to be done by hand. Set `k8s_minor` in
+the inventory and run:
+
+```bash
+cd ansible
+ansible-playbook -i inventories/prod.yml upgrade_cluster.yml
+```
+
+It checks the target is the cluster's minor or the next, pauses Kured, stages
+the image on every node, upgrades the control plane nodes one at a time
+(`kubeadm` copied out of the staged image with podman and run before the
+reboot), then the workers, and resumes Kured. Nodes already on the target are
+skipped, so it can be re-run after a failure. Settings are in
+`ansible/group_vars/all.yml`.

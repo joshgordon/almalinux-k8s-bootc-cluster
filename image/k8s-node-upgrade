@@ -1,0 +1,402 @@
+#!/bin/bash
+# Upgrades this node's Kubernetes and node image.
+#
+#   k8s-node-upgrade job
+#       Run by system-upgrade-controller, in a privileged pod whose image is
+#       the node image being upgraded to, with the host's root at /host.
+#       Brings this node onto that image: runs that image's kubeadm against
+#       the host (`upgrade apply` on the first control plane node,
+#       `upgrade node` everywhere else), then switches the host to the image
+#       and reboots. After the reboot the job runs again, sees the node is
+#       done, and exits 0.
+#
+#   k8s-node-upgrade wait-for-plan PLAN
+#       The workers' prepare step: waits until Plan PLAN has finished the
+#       same version, so workers only start once the control plane is done.
+#
+#   k8s-node-upgrade boot
+#       Run at boot on control plane nodes (k8s-control-plane-patch.service).
+#       If the booted image's kubeadm is a newer patch release than the
+#       cluster, runs `kubeadm upgrade apply`; if only this node's control
+#       plane is behind, runs `kubeadm upgrade node`. Leaves minor upgrades
+#       to system-upgrade-controller.
+#
+# Anything that runs kubeadm or reboots holds Kured's lock, so Kured never
+# reboots another node in the middle of it, and two nodes never run kubeadm
+# at once.
+#
+# Settings can go in /etc/k8s-node-upgrade.conf (shell variables):
+#   NODE_IMAGE_REPO   image repository (default below)
+#   DRAIN_TIMEOUT     kubectl drain --timeout (default 15m)
+#   ETCD_SNAPSHOT     snapshot etcd before `kubeadm upgrade apply` (default true)
+#   KURED_NAMESPACE / KURED_DAEMONSET   where Kured's lock is (default: find
+#                     the DaemonSet named kured)
+#   KURED_LOCK_ANNOTATION               (default weave.works/kured-node-lock)
+#   KURED_WAIT        seconds to wait for Kured's lock (default 7200)
+set -euo pipefail
+
+log() { echo "k8s-node-upgrade: $*" >&2; }
+die() { log "error: $*"; exit 1; }
+
+STATE_DIR=/var/lib/k8s-node-upgrade
+
+# --- versions ---------------------------------------------------------------
+
+# v1.37.2 -> 1.37
+minor() { local v=${1#v}; echo "${v%.*}"; }
+
+# true if version $1 is newer than $2
+ver_gt() {
+  [ "${1#v}" != "${2#v}" ] &&
+    [ "$(printf '%s\n%s\n' "${1#v}" "${2#v}" | sort -V | tail -n1)" = "${1#v}" ]
+}
+
+# --- environment ------------------------------------------------------------
+
+# ROOT is where the host's filesystem is: / at boot, /host in the job.
+# host runs a command on the host. In the job it goes through systemd-run, so
+# it runs as a normal host service (and survives the pod being killed).
+setup_boot() {
+  ROOT=""
+  host() { "$@"; }
+  NODE=$(uname -n | tr '[:upper:]' '[:lower:]')
+  KUBECTL=(kubectl --kubeconfig /etc/kubernetes/admin.conf)
+  load_config
+}
+
+setup_job() {
+  [ -d /host/proc/1 ] || die "the host's root isn't mounted at /host"
+  command -v nsenter >/dev/null || die "nsenter is missing from the image"
+  ROOT=/host
+  host() {
+    nsenter -t 1 -m -u -i -n -p -- \
+      systemd-run --quiet --wait --pipe --collect --service-type=exec -- "$@"
+  }
+  NODE=${SYSTEM_UPGRADE_NODE_NAME:?not run by system-upgrade-controller}
+  # In-cluster service account
+  KUBECTL=(kubectl)
+  load_config
+}
+
+load_config() {
+  if [ -f "$ROOT/etc/k8s-node-upgrade.conf" ]; then
+    # shellcheck disable=SC1091
+    . "$ROOT/etc/k8s-node-upgrade.conf"
+  fi
+  NODE_IMAGE_REPO=${NODE_IMAGE_REPO:-ghcr.io/joshgordon/almalinux-k8s-bootc-cluster}
+  DRAIN_TIMEOUT=${DRAIN_TIMEOUT:-15m}
+  ETCD_SNAPSHOT=${ETCD_SNAPSHOT:-true}
+  KURED_LOCK_ANNOTATION=${KURED_LOCK_ANNOTATION:-weave.works/kured-node-lock}
+  KURED_WAIT=${KURED_WAIT:-7200}
+}
+
+kubectl_() { "${KUBECTL[@]}" "$@"; }
+
+# Admin kubeconfig on the host (control plane nodes only)
+admin_kubectl() { host kubectl --kubeconfig /etc/kubernetes/admin.conf "$@"; }
+
+# Reads JSON on stdin and prints a Python expression of it (d), "" for None.
+jget() {
+  python3 -c '
+import json, sys
+d = json.load(sys.stdin)
+v = eval(sys.argv[1], {"d": d})
+print("" if v is None else v)' "$1"
+}
+
+is_control_plane() { [ -f "$ROOT/etc/kubernetes/manifests/kube-apiserver.yaml" ]; }
+
+bootc_status() { host bootc status --format=json; }
+
+# Version of this node's API server, from its static pod manifest
+node_cp_version() {
+  sed -n 's/.*image:.*kube-apiserver:\(v[^"[:space:]]*\).*/\1/p' \
+    "$ROOT/etc/kubernetes/manifests/kube-apiserver.yaml" | head -n1
+}
+
+kubeadm_cluster_config() {
+  kubectl_ -n kube-system get configmap kubeadm-config \
+    -o jsonpath='{.data.ClusterConfiguration}'
+}
+
+# The cluster's Kubernetes version, as recorded by `kubeadm upgrade apply`
+cluster_version() {
+  kubeadm_cluster_config | sed -n 's/^kubernetesVersion: *//p'
+}
+
+# The cluster runs without kube-proxy (Cilium replaces it). kubeadm upgrade
+# only leaves it out if the stored config says proxy.disabled: true.
+check_proxy_disabled() {
+  kubeadm_cluster_config | awk '
+    /^proxy:/ { p = 1; next }
+    p && /^[^ ]/ { p = 0 }
+    p && /^ +disabled: *true/ { found = 1 }
+    END { exit !found }' ||
+    die "kubeadm-config doesn't set proxy.disabled: true, so kubeadm would install kube-proxy next to Cilium. Add it to the ClusterConfiguration first."
+}
+
+wait_for_apiserver() {
+  local i
+  log "waiting for the local API server"
+  for i in $(seq 1 240); do
+    curl -sfk -o /dev/null https://127.0.0.1:6443/readyz && break
+    [ "$i" -lt 240 ] || die "the local API server didn't become ready"
+    sleep 5
+  done
+  # Then until the kube-apiserver-lb Service sends it traffic again, so the
+  # next node isn't taken down while this one isn't serving yet.
+  local addr
+  addr=$(sed -n 's/.*kube-apiserver.advertise-address.endpoint: *\([^:]*\):.*/\1/p' \
+    "$ROOT/etc/kubernetes/manifests/kube-apiserver.yaml" | head -n1)
+  [ -n "$addr" ] || return 0
+  log "waiting for the load balancer to use $addr"
+  for i in $(seq 1 120); do
+    if kubectl_ -n kube-system get endpointslices \
+        -l kubernetes.io/service-name=kube-apiserver-lb -o json 2>/dev/null |
+        jget "'$addr' in [a for s in d['items'] for e in (s.get('endpoints') or []) if (e.get('conditions') or {}).get('ready') for a in e['addresses']]" |
+        grep -qx True; then
+      return 0
+    fi
+    sleep 5
+  done
+  die "the load balancer didn't pick up this API server"
+}
+
+# --- Kured's lock -----------------------------------------------------------
+
+kured_find() {
+  if [ -n "${KURED_DAEMONSET:-}" ]; then
+    KURED_NAMESPACE=${KURED_NAMESPACE:-kube-system}
+    return
+  fi
+  KURED_DAEMONSET=kured
+  KURED_NAMESPACE=$(kubectl_ get daemonsets -A --field-selector metadata.name=kured \
+    -o jsonpath='{.items[0].metadata.namespace}' 2>/dev/null || true)
+  if [ -z "$KURED_NAMESPACE" ]; then
+    log "Kured isn't installed; not taking its lock"
+    KURED_DAEMONSET=""
+  fi
+}
+
+# Prints "<nodeID> <resourceVersion>"; nodeID is "-" when unlocked.
+kured_read() {
+  kubectl_ -n "$KURED_NAMESPACE" get daemonset "$KURED_DAEMONSET" -o json | jget "
+(lambda raw: (
+  (lambda l: ('MULTI' if 'locks' in l else (l.get('nodeID') or '-')))(__import__('json').loads(raw)) if raw else '-'
+))(d['metadata'].get('annotations', {}).get('$KURED_LOCK_ANNOTATION', '')) + ' ' + d['metadata']['resourceVersion']"
+}
+
+# kured_lock OWNER [ADOPT]: waits for Kured's lock and takes it as OWNER. If
+# it's held by ADOPT (Kured's own lock for this node's reboot), takes it over
+# instead of waiting, so no other node gets a turn in between.
+kured_lock() {
+  local owner=$1 adopt=${2:-} start holder rv value
+  [ -n "$KURED_DAEMONSET" ] || return 0
+  value=$(python3 -c 'import json, sys; print(json.dumps({"nodeID": sys.argv[1]}))' "$owner")
+  start=$(date +%s)
+  while :; do
+    read -r holder rv < <(kured_read) || true
+    [ -n "${rv:-}" ] || die "can't read Kured's DaemonSet $KURED_NAMESPACE/$KURED_DAEMONSET"
+    case $holder in
+      MULTI) die "Kured runs with --concurrency above 1; its lock format isn't supported" ;;
+      "$owner") return 0 ;;
+      -)
+        kubectl_ -n "$KURED_NAMESPACE" annotate daemonset "$KURED_DAEMONSET" \
+          --resource-version="$rv" "$KURED_LOCK_ANNOTATION=$value" >/dev/null 2>&1 &&
+          { log "took Kured's lock"; return 0; } ;;
+      *)
+        if [ -n "$adopt" ] && [ "$holder" = "$adopt" ]; then
+          kubectl_ -n "$KURED_NAMESPACE" annotate daemonset "$KURED_DAEMONSET" --overwrite \
+            --resource-version="$rv" "$KURED_LOCK_ANNOTATION=$value" >/dev/null 2>&1 &&
+            { log "took over Kured's lock from $adopt"; return 0; }
+        fi ;;
+    esac
+    [ $(($(date +%s) - start)) -lt "$KURED_WAIT" ] ||
+      die "gave up waiting for Kured's lock (held by $holder)"
+    log "waiting for Kured's lock (held by $holder)"
+    sleep 30
+  done
+}
+
+kured_unlock() {
+  local owner=$1 holder rv
+  [ -n "$KURED_DAEMONSET" ] || return 0
+  read -r holder rv < <(kured_read) || return 0
+  [ "$holder" = "$owner" ] || return 0
+  kubectl_ -n "$KURED_NAMESPACE" annotate daemonset "$KURED_DAEMONSET" \
+    --resource-version="$rv" "$KURED_LOCK_ANNOTATION-" >/dev/null &&
+    log "released Kured's lock"
+}
+
+# --- kubeadm ----------------------------------------------------------------
+
+snapshot_etcd() {
+  local version=$1
+  [ "$ETCD_SNAPSHOT" = true ] || return 0
+  log "snapshotting etcd to /var/lib/etcd/pre-upgrade-$version.db"
+  admin_kubectl -n kube-system exec "etcd-$NODE" -- etcdctl \
+    --endpoints=https://127.0.0.1:2379 \
+    --cacert=/etc/kubernetes/pki/etcd/ca.crt \
+    --cert=/etc/kubernetes/pki/etcd/server.crt \
+    --key=/etc/kubernetes/pki/etcd/server.key \
+    snapshot save "/var/lib/etcd/pre-upgrade-$version.db" >/dev/null ||
+    die "etcd snapshot failed (set ETCD_SNAPSHOT=false in /etc/k8s-node-upgrade.conf to skip it)"
+}
+
+# upgrade_control_plane KUBEADM TARGET: KUBEADM is a path on the host.
+upgrade_control_plane() {
+  local kubeadm=$1 target=$2 cluster node_v
+  cluster=$(cluster_version)
+  node_v=$(node_cp_version)
+  [ -n "$cluster" ] || die "can't read the cluster version from kubeadm-config"
+  ver_gt "$cluster" "$target" &&
+    die "the cluster runs $cluster, newer than this image's kubeadm $target"
+  local cm tm
+  cm=$(minor "$cluster") tm=$(minor "$target")
+  [ "$tm" = "$cm" ] || [ "$tm" = "${cm%.*}.$((${cm#*.} + 1))" ] ||
+    die "can't upgrade from $cluster to $target: kubeadm upgrades one minor at a time"
+  check_proxy_disabled
+
+  if ver_gt "$target" "$cluster"; then
+    snapshot_etcd "$cluster"
+    log "kubeadm upgrade apply $target (cluster runs $cluster)"
+    host "$kubeadm" upgrade apply "$target" --yes
+  elif [ "$node_v" != "$cluster" ]; then
+    log "kubeadm upgrade node (this node runs $node_v, the cluster $cluster)"
+    host "$kubeadm" upgrade node
+  else
+    log "control plane already at $cluster"
+    return 0
+  fi
+  wait_for_apiserver
+}
+
+# --- job --------------------------------------------------------------------
+
+job() {
+  setup_job
+  local target_image="$NODE_IMAGE_REPO:${SYSTEM_UPGRADE_PLAN_LATEST_VERSION:?}"
+  local target owner="suc-$NODE" status spec staged kubelet_v
+  target=$(kubeadm version -o short)
+  status=$(bootc_status)
+  spec=$(jget '(d.get("spec", {}).get("image") or {}).get("image")' <<<"$status")
+  staged=$(jget '(d["status"].get("staged") or {}).get("image") and "yes"' <<<"$status")
+  kubelet_v=$(host kubelet --version | awk '{print $2}')
+  log "node $NODE: image $spec, kubelet $kubelet_v; target $target_image (kubeadm $target)"
+
+  kured_find
+
+  # Done: on the image, nothing pending, and at the target minor. Patch
+  # differences are left to the boot unit and the next run.
+  if [ "$spec" = "$target_image" ] && [ -z "$staged" ] &&
+      [ "$(minor "$kubelet_v")" = "$(minor "$target")" ] &&
+      { ! is_control_plane || [ "$(minor "$(node_cp_version)")" = "$(minor "$target")" ]; }; then
+    if is_control_plane; then
+      wait_for_apiserver
+    fi
+    kubectl_ -n kube-system wait pod -l k8s-app=cilium \
+      --field-selector "spec.nodeName=$NODE" --for=condition=Ready --timeout=10m >/dev/null
+    kured_unlock "$owner"
+    log "done"
+    return 0
+  fi
+
+  if ! is_control_plane; then
+    local cluster
+    cluster=$(cluster_version)
+    [ "$(minor "$cluster")" = "$(minor "$target")" ] ||
+      die "the control plane runs $cluster; upgrade it to $(minor "$target") before the workers"
+  fi
+
+  # Held through the reboot and released by the run after it. If this run
+  # fails before the reboot, it's released so Kured isn't stuck.
+  kured_lock "$owner"
+  LOCK_OWNER=$owner REBOOTING=false
+  trap '[ "$REBOOTING" = true ] || kured_unlock "$LOCK_OWNER"' EXIT
+
+  log "draining $NODE"
+  kubectl_ drain "$NODE" --ignore-daemonsets --delete-emptydir-data \
+    --timeout="$DRAIN_TIMEOUT" \
+    --pod-selector='!upgrade.cattle.io/plan,!upgrade.cattle.io/controller'
+
+  # The host's /usr is read-only and has the old kubeadm; run this image's.
+  mkdir -p "/host$STATE_DIR"
+  cp /usr/bin/kubeadm "/host$STATE_DIR/kubeadm"
+  if is_control_plane; then
+    upgrade_control_plane "$STATE_DIR/kubeadm" "$target"
+  else
+    log "kubeadm upgrade node"
+    host "$STATE_DIR/kubeadm" upgrade node
+  fi
+  rm -f "/host$STATE_DIR/kubeadm"
+
+  log "switching to $target_image and rebooting"
+  REBOOTING=true
+  # bootc reboots when there's something to boot into, which kills this pod
+  if [ "$spec" != "$target_image" ]; then
+    host bootc switch --apply "$target_image" || true
+  else
+    host bootc upgrade --apply || true
+  fi
+  sleep 300
+  REBOOTING=false
+  die "nothing to reboot into: the node's image is already $target_image but it isn't at $(minor "$target")"
+}
+
+# --- wait-for-plan ----------------------------------------------------------
+
+wait_for_plan() {
+  local plan=${1:?usage: k8s-node-upgrade wait-for-plan PLAN}
+  local want=${SYSTEM_UPGRADE_PLAN_LATEST_VERSION:?not run by system-upgrade-controller}
+  local ns state
+  ns=$(cat /var/run/secrets/kubernetes.io/serviceaccount/namespace)
+  while :; do
+    state=$(kubectl -n "$ns" get plan "$plan" -o json | jget "
+(lambda s: 'done' if s.get('latestVersion') == '$want'
+  and not s.get('applying')
+  and any(c['type'] == 'Complete' and c['status'] == 'True' for c in s.get('conditions', []))
+  else 'version=%s applying=%s' % (s.get('latestVersion'), ','.join(s.get('applying') or [])))(d.get('status', {}))")
+    [ "$state" = "done" ] && { log "plan $plan finished $want"; return 0; }
+    log "waiting for plan $plan to finish $want ($state)"
+    sleep 30
+  done
+}
+
+# --- boot -------------------------------------------------------------------
+
+boot() {
+  setup_boot
+  is_control_plane || exit 0
+  wait_for_apiserver
+  local target cluster node_v owner="kubeadm-$NODE"
+  target=$(kubeadm version -o short)
+  cluster=$(cluster_version)
+  node_v=$(node_cp_version)
+
+  if [ "$(minor "$target")" != "$(minor "$cluster")" ]; then
+    log "kubeadm $target and cluster $cluster are different minors; leaving that to system-upgrade-controller"
+    return 0
+  fi
+  if ver_gt "$cluster" "$target"; then
+    log "warning: the cluster runs $cluster, newer than this image's kubeadm $target (rolled back?)"
+    return 0
+  fi
+  if [ "$target" = "$cluster" ] && [ "$node_v" = "$cluster" ]; then
+    log "control plane is current ($cluster)"
+    return 0
+  fi
+
+  kured_find
+  # Usually Kured still holds its lock for this node's reboot; take it over.
+  kured_lock "$owner" "$NODE"
+  LOCK_OWNER=$owner
+  trap 'kured_unlock "$LOCK_OWNER"' EXIT
+  upgrade_control_plane /usr/bin/kubeadm "$target"
+}
+
+case ${1:-} in
+  job) job ;;
+  wait-for-plan) shift; wait_for_plan "$@" ;;
+  boot) boot ;;
+  *) echo "usage: $0 job | wait-for-plan PLAN | boot" >&2; exit 2 ;;
+esac
