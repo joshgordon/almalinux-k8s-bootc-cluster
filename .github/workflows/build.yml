@@ -21,6 +21,23 @@ on:
   workflow_dispatch:
 
 jobs:
+  # The Kubernetes minor version the image is built for, from the Containerfile.
+  # Main builds are also tagged k8s-<minor> (e.g. k8s-1.36); nodes follow that
+  # tag, so a Kubernetes minor bump on main never reaches them until
+  # upgrade_cluster.yml moves them to the next tag.
+  k8s-version:
+    name: Read Kubernetes version
+    runs-on: ubuntu-latest
+    outputs:
+      minor: ${{ steps.read.outputs.minor }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: read
+        run: |
+          minor=$(sed -n 's/^ARG k8s_version=//p' image/Containerfile)
+          [[ "$minor" =~ ^[0-9]+\.[0-9]+$ ]] || { echo "Can't read k8s_version: '$minor'"; exit 1; }
+          echo "minor=$minor" >> "$GITHUB_OUTPUT"
+
   build-image:
     name: Build image
     uses: AlmaLinux/atomic-ci/.github/workflows/build-image.yml@v13
@@ -46,7 +63,7 @@ jobs:
 
   promote-image:
     name: Promote image
-    needs: build-image
+    needs: [build-image, k8s-version]
     if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
     uses: AlmaLinux/atomic-ci/.github/workflows/retag-image.yml@v13
     with:
@@ -57,6 +74,7 @@ jobs:
         ${{ needs.build-image.outputs.major-version }}
         ${{ needs.build-image.outputs.redhat-version-id }}
         ${{ needs.build-image.outputs.version }}
+        k8s-${{ needs.k8s-version.outputs.minor }}
     secrets:
       REGISTRY_TOKEN: ${{ secrets.GITHUB_TOKEN }}
     permissions:

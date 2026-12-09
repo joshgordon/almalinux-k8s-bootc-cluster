@@ -2,19 +2,25 @@
 - name: Initialize bootc image
   hosts: all
   become: true
-  vars:
-    bootc_image: ghcr.io/joshgordon/almalinux-k8s-bootc-cluster:latest
   tasks:
+    # Nodes already in the cluster are left alone: switching them here would
+    # reboot them all at once. upgrade_cluster.yml moves them, one at a time.
+    - name: Check if node is already in a cluster
+      ansible.builtin.stat:
+        path: /etc/kubernetes/kubelet.conf
+      register: kubelet_conf
+
     - name: Switch bootc image
       ansible.builtin.command:
         cmd: bootc switch {{ bootc_image }}
       register: bootc_switch
       changed_when: "'Queued for next boot' in bootc_switch.stdout"
+      when: not kubelet_conf.stat.exists
 
     - name: Reboot into new image
       ansible.builtin.reboot:
         reboot_timeout: 300
-      when: bootc_switch.changed
+      when: bootc_switch is changed
 
 - name: Initialize first control plane node
   hosts: k8s_control_plane[0]

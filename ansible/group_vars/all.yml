@@ -1,0 +1,22 @@
+---
+# The node image. CI tags each main build with the Kubernetes minor version it
+# carries (k8s-1.36, k8s-1.37, ...), so nodes on k8s-<k8s_minor> keep getting
+# OS and Kubernetes patch updates but never jump to a new minor on their own.
+# k8s_minor is set in the inventory.
+bootc_image_repo: ghcr.io/joshgordon/almalinux-k8s-bootc-cluster
+bootc_image: "{{ bootc_image_repo }}:k8s-{{ k8s_minor }}"
+
+# Kubernetes node name. The kubelet registers under the machine's hostname.
+k8s_node_name: "{{ ansible_facts['nodename'] | lower }}"
+
+# upgrade_cluster.yml
+kubectl: kubectl --kubeconfig /etc/kubernetes/admin.conf
+drain_args: --ignore-daemonsets --delete-emptydir-data --timeout=15m
+node_reboot_timeout: 900
+etcd_snapshot: true
+# Kured is paused for the upgrade by taking its lock. Set kured_daemonset to
+# "" if Kured isn't installed.
+kured_namespace: kube-system
+kured_daemonset: kured
+kured_lock_annotation: weave.works/kured-node-lock
+kured_lock_owner: ansible-upgrade-cluster

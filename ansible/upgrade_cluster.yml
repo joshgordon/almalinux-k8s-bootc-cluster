@@ -1,0 +1,387 @@
+---
+# Moves every node onto the image for k8s_minor (set in the inventory) and
+# upgrades Kubernetes to the version in that image, one node at a time:
+# control plane nodes first, then workers.
+#
+#   ansible-playbook -i inventories/prod.yml upgrade_cluster.yml
+#
+# Use it for:
+#   - a minor upgrade: bump k8s_minor by one in the inventory and run it.
+#   - a patch upgrade: run it with k8s_minor unchanged. Kured keeps the nodes'
+#     OS and kubelet current, but only kubeadm upgrades the control plane
+#     (API server, etcd, ...), so it lags until this runs.
+#   - moving nodes from :latest to the k8s-<minor> tag the first time.
+#
+# Safe to re-run after a failure: nodes already on the target image and
+# version are skipped.
+#
+# How it fits bootc: kubeadm and the kubelet come in the same image, but
+# kubeadm has to upgrade a control plane node before its kubelet does. So on
+# control plane nodes, kubeadm is copied out of the staged image and run from
+# /var/tmp before the reboot. Workers reboot first, then run `kubeadm upgrade
+# node` from the new image.
+
+- name: Gather facts
+  hosts: k8s_cluster
+  gather_facts: true
+  tasks: []
+
+- name: Check the cluster and pause Kured
+  hosts: k8s_control_plane[0]
+  become: true
+  gather_facts: false
+  tasks:
+    - name: Check the inventory
+      ansible.builtin.assert:
+        that:
+          - groups['k8s_control_plane'] | length > 1
+          - k8s_minor is string
+          - k8s_minor is match('^\d+\.\d+$')
+        fail_msg: >-
+          Needs at least two control plane nodes (kubectl runs on another one
+          while a node reboots), and k8s_minor as a quoted string like "1.37".
+        quiet: true
+
+    - name: Read the cluster version
+      ansible.builtin.command: "{{ kubectl }} version -o json"
+      register: version_out
+      changed_when: false
+
+    - name: Note the cluster version
+      ansible.builtin.set_fact:
+        cluster_version: "{{ (version_out.stdout | from_json).serverVersion.gitVersion }}"
+
+    - name: Check the target is this minor or the next
+      ansible.builtin.assert:
+        that: k8s_minor in [current_minor, next_minor]
+        fail_msg: >-
+          The cluster runs {{ cluster_version }}. kubeadm only upgrades one
+          minor at a time, so set k8s_minor to {{ current_minor }} or
+          {{ next_minor }}.
+        quiet: true
+      vars:
+        parts: "{{ cluster_version.lstrip('v').split('.') }}"
+        current_minor: "{{ parts[0] }}.{{ parts[1] }}"
+        next_minor: "{{ parts[0] }}.{{ parts[1] | int + 1 }}"
+
+    # The cluster was set up without kube-proxy (Cilium replaces it).
+    # kubeadm upgrade only skips it if the stored config says so.
+    - name: Read kubeadm-config
+      ansible.builtin.command: >-
+        {{ kubectl }} -n kube-system get configmap kubeadm-config
+        -o jsonpath={.data.ClusterConfiguration}
+      register: kubeadm_config
+      changed_when: false
+
+    - name: Check kubeadm won't install kube-proxy
+      ansible.builtin.assert:
+        that: (kubeadm_config.stdout | from_yaml).proxy.disabled | default(false)
+        fail_msg: >-
+          kubeadm-config doesn't have proxy.disabled: true, so kubeadm upgrade
+          would install kube-proxy next to Cilium. Add it to the
+          ClusterConfiguration in the kubeadm-config ConfigMap first.
+        quiet: true
+
+    - name: Check every node is Ready
+      ansible.builtin.command: "{{ kubectl }} wait --for=condition=Ready nodes --all --timeout=10s"
+      changed_when: false
+
+    - name: Read the Kured lock
+      ansible.builtin.command: >-
+        {{ kubectl }} -n {{ kured_namespace }} get daemonset {{ kured_daemonset }} -o json
+      register: kured_ds
+      changed_when: false
+      failed_when: kured_ds.rc != 0 and 'NotFound' not in kured_ds.stderr
+      when: kured_daemonset | length > 0
+
+    - name: Pause Kured
+      when: kured_ds is not skipped and kured_ds.rc == 0
+      vars:
+        lock: >-
+          {{ (kured_ds.stdout | from_json).metadata.annotations
+             | default({}) | dict2items
+             | selectattr('key', 'eq', kured_lock_annotation)
+             | map(attribute='value') | first | default('') }}
+      block:
+        - name: Check Kured isn't rebooting a node
+          ansible.builtin.assert:
+            that: lock == '' or (lock | from_json).nodeID == kured_lock_owner
+            fail_msg: "Kured holds its lock ({{ lock }}). Wait for that reboot to finish and run this again."
+            quiet: true
+
+        # Kured won't reboot anything while another node holds the lock.
+        # https://kured.dev/docs/operation/#disabling-reboots
+        - name: Take the Kured lock
+          ansible.builtin.command:
+            argv:
+              - kubectl
+              - --kubeconfig
+              - /etc/kubernetes/admin.conf
+              - -n
+              - "{{ kured_namespace }}"
+              - annotate
+              - daemonset
+              - "{{ kured_daemonset }}"
+              - "{{ kured_lock_annotation }}={{ {'nodeID': kured_lock_owner} | to_json }}"
+          when: lock == ''
+          changed_when: true
+
+- name: Stage the image on every node
+  hosts: k8s_cluster
+  become: true
+  gather_facts: false
+  tasks:
+    - name: Read bootc status
+      ansible.builtin.command: bootc status --format=json
+      register: bootc_status
+      changed_when: false
+
+    - name: Switch to the image
+      ansible.builtin.command: bootc switch {{ bootc_image }}
+      when: (bootc_status.stdout | from_json).spec.image.image | default('') != bootc_image
+      changed_when: true
+
+    # Already on the tag: pick up its newest build, so every node ends up on
+    # the same one.
+    - name: Stage the newest build of the image
+      ansible.builtin.command: bootc upgrade
+      register: bootc_upgrade
+      when: (bootc_status.stdout | from_json).spec.image.image | default('') == bootc_image
+      changed_when: "'Queued for next boot' in bootc_upgrade.stdout"
+
+- name: Upgrade the control plane nodes one at a time
+  hosts: k8s_control_plane
+  become: true
+  gather_facts: false
+  serial: 1
+  order: inventory
+  vars:
+    first_cp: "{{ groups['k8s_control_plane'][0] }}"
+    kubectl_host: "{{ groups['k8s_control_plane'] | difference([inventory_hostname]) | first }}"
+    upgrade_dir: /var/tmp/k8s-upgrade
+  tasks:
+    - name: Read bootc status
+      ansible.builtin.command: bootc status --format=json
+      register: bootc_status
+      changed_when: false
+
+    - name: Note the staged image
+      ansible.builtin.set_fact:
+        staged_digest: "{{ ((bootc_status.stdout | from_json).status.staged or {}).image.imageDigest | default('') }}"
+
+    # /usr is read-only and only the staged image has the new kubeadm, so pull
+    # that exact build with podman and copy kubeadm out of it.
+    - name: Copy kubeadm out of the staged image
+      ansible.builtin.shell:
+        executable: /bin/bash
+        cmd: |
+          set -euo pipefail
+          img={{ bootc_image_repo }}@{{ staged_digest }}
+          auth=()
+          [ -f /etc/ostree/auth.json ] && auth=(--authfile /etc/ostree/auth.json)
+          podman pull --quiet "${auth[@]}" "$img" >/dev/null
+          ctr=$(podman create "$img" /bin/true)
+          trap 'podman rm -f "$ctr" >/dev/null; podman rmi -f "$img" >/dev/null' EXIT
+          mkdir -p {{ upgrade_dir }}
+          podman cp "$ctr:/usr/bin/kubeadm" {{ upgrade_dir }}/kubeadm
+      when: staged_digest | length > 0
+      changed_when: true
+
+    - name: Pick the kubeadm to run
+      ansible.builtin.set_fact:
+        kubeadm_bin: "{{ upgrade_dir ~ '/kubeadm' if staged_digest | length > 0 else '/usr/bin/kubeadm' }}"
+
+    - name: Read the target version
+      ansible.builtin.command: "{{ kubeadm_bin }} version -o short"
+      register: kubeadm_version
+      changed_when: false
+
+    - name: Read the API server manifest
+      ansible.builtin.slurp:
+        src: /etc/kubernetes/manifests/kube-apiserver.yaml
+      register: apiserver_manifest
+
+    - name: Note the versions
+      ansible.builtin.set_fact:
+        target_version: "{{ kubeadm_version.stdout | trim }}"
+        node_version: >-
+          {{ (apiserver_manifest.content | b64decode | from_yaml).spec.containers[0].image.rsplit(':', 1)[1] }}
+
+    - name: Check the versions
+      ansible.builtin.assert:
+        that:
+          - target_version == hostvars[first_cp].target_version
+          - target_version.lstrip('v') is version(hostvars[first_cp].cluster_version.lstrip('v'), '>=')
+        fail_msg: >-
+          This node's image has kubeadm {{ target_version }}; {{ first_cp }}
+          has {{ hostvars[first_cp].target_version }} and the cluster runs
+          {{ hostvars[first_cp].cluster_version }}. Was the image rebuilt in
+          the middle of the run? Run it again.
+        quiet: true
+
+    - name: Upgrade the control plane on this node
+      when: node_version != target_version
+      block:
+        - name: Snapshot etcd
+          ansible.builtin.command: >-
+            {{ kubectl }} -n kube-system exec etcd-{{ k8s_node_name }} --
+            etcdctl --endpoints=https://127.0.0.1:2379
+            --cacert=/etc/kubernetes/pki/etcd/ca.crt
+            --cert=/etc/kubernetes/pki/etcd/server.crt
+            --key=/etc/kubernetes/pki/etcd/server.key
+            snapshot save /var/lib/etcd/pre-upgrade-{{ node_version }}.db
+          when: etcd_snapshot and inventory_hostname == first_cp
+          changed_when: true
+
+        - name: Show the upgrade plan
+          ansible.builtin.command: "{{ kubeadm_bin }} upgrade plan {{ target_version }}"
+          register: upgrade_plan
+          when: inventory_hostname == first_cp
+          changed_when: false
+
+        - name: Print the upgrade plan
+          ansible.builtin.debug:
+            msg: "{{ upgrade_plan.stdout_lines }}"
+          when: inventory_hostname == first_cp
+
+        - name: Upgrade the cluster
+          ansible.builtin.command: "{{ kubeadm_bin }} upgrade apply {{ target_version }} --yes"
+          when: inventory_hostname == first_cp
+          changed_when: true
+
+        - name: Upgrade this control plane node
+          ansible.builtin.command: "{{ kubeadm_bin }} upgrade node"
+          when: inventory_hostname != first_cp
+          changed_when: true
+
+        - name: Wait for the API server
+          ansible.builtin.include_tasks: tasks/wait_apiserver.yml
+
+    - name: Reboot into the new image
+      ansible.builtin.include_tasks: tasks/drain_reboot.yml
+
+    - name: Wait for the API server
+      ansible.builtin.include_tasks: tasks/wait_apiserver.yml
+
+    - name: Check the kubelet version
+      ansible.builtin.command: >-
+        {{ kubectl }} get node {{ k8s_node_name }} -o jsonpath={.status.nodeInfo.kubeletVersion}
+      register: kubelet_version
+      until: kubelet_version.stdout == target_version
+      retries: 30
+      delay: 10
+      changed_when: false
+
+    - name: Uncordon the node
+      ansible.builtin.command: "{{ kubectl }} uncordon {{ k8s_node_name }}"
+      register: uncordon
+      changed_when: "'already uncordoned' not in uncordon.stdout"
+
+    - name: Remove the copied kubeadm
+      ansible.builtin.file:
+        path: "{{ upgrade_dir }}"
+        state: absent
+
+- name: Upgrade the workers one at a time
+  hosts: k8s_workers
+  become: true
+  gather_facts: false
+  serial: 1
+  vars:
+    first_cp: "{{ groups['k8s_control_plane'][0] }}"
+    kubectl_host: "{{ first_cp }}"
+  tasks:
+    - name: Read the kubelet version
+      ansible.builtin.command: >-
+        {{ kubectl }} get node {{ k8s_node_name }} -o jsonpath={.status.nodeInfo.kubeletVersion}
+      register: kubelet_before
+      delegate_to: "{{ kubectl_host }}"
+      changed_when: false
+
+    - name: Reboot into the new image
+      ansible.builtin.include_tasks: tasks/drain_reboot.yml
+
+    - name: Read the new kubelet version
+      ansible.builtin.command: kubelet --version
+      register: kubelet_after
+      changed_when: false
+
+    # The kubelet is already new here; this brings its config in line.
+    - name: Upgrade the kubelet config
+      when: kubelet_after.stdout.split()[-1] != kubelet_before.stdout
+      block:
+        - name: Run kubeadm upgrade node
+          ansible.builtin.command: kubeadm upgrade node
+          changed_when: true
+
+        - name: Restart the kubelet
+          ansible.builtin.systemd_service:
+            name: kubelet
+            state: restarted
+
+        - name: Wait for the node to be Ready
+          ansible.builtin.command: >-
+            {{ kubectl }} wait --for=condition=Ready node/{{ k8s_node_name }} --timeout=10m
+          delegate_to: "{{ kubectl_host }}"
+          changed_when: false
+
+    - name: Check the kubelet matches the control plane
+      ansible.builtin.assert:
+        that: kubelet_after.stdout.split()[-1] == hostvars[first_cp].target_version
+        fail_msg: >-
+          This node has kubelet {{ kubelet_after.stdout.split()[-1] }}, the
+          control plane {{ hostvars[first_cp].target_version }}.
+        quiet: true
+      when: hostvars[first_cp].target_version is defined
+
+    - name: Uncordon the node
+      ansible.builtin.command: "{{ kubectl }} uncordon {{ k8s_node_name }}"
+      register: uncordon
+      delegate_to: "{{ kubectl_host }}"
+      changed_when: "'already uncordoned' not in uncordon.stdout"
+
+- name: Resume Kured and check the cluster
+  hosts: k8s_control_plane[0]
+  become: true
+  gather_facts: false
+  tasks:
+    - name: Release the Kured lock
+      ansible.builtin.command:
+        argv:
+          - kubectl
+          - --kubeconfig
+          - /etc/kubernetes/admin.conf
+          - -n
+          - "{{ kured_namespace }}"
+          - annotate
+          - daemonset
+          - "{{ kured_daemonset }}"
+          - "{{ kured_lock_annotation }}-"
+      when: kured_ds is not skipped and kured_ds.rc == 0
+      changed_when: true
+
+    - name: Check kube-proxy wasn't installed
+      ansible.builtin.command: "{{ kubectl }} -n kube-system get daemonset kube-proxy"
+      register: kube_proxy
+      changed_when: false
+      failed_when: kube_proxy.rc == 0
+
+    - name: Read the nodes
+      ansible.builtin.command: "{{ kubectl }} get nodes -o wide"
+      register: nodes
+      changed_when: false
+
+    - name: Show the nodes
+      ansible.builtin.debug:
+        msg: "{{ nodes.stdout_lines }}"
+
+    - name: Read the Cilium status
+      ansible.builtin.command: /usr/local/bin/cilium status --wait
+      environment:
+        KUBECONFIG: /etc/kubernetes/admin.conf
+      register: cilium_status
+      changed_when: false
+
+    - name: Show the Cilium status
+      ansible.builtin.debug:
+        msg: "{{ cilium_status.stdout_lines }}"
