@@ -23,7 +23,7 @@ on:
 jobs:
   build-image:
     name: Build image
-    uses: AlmaLinux/atomic-ci/.github/workflows/build-image.yml@v13
+    uses: AlmaLinux/atomic-ci/.github/workflows/build-image.yml@v14
     with:
       containerfile: image/Containerfile
       image-name: almalinux-k8s-bootc-cluster
@@ -48,7 +48,7 @@ jobs:
     name: Promote image
     needs: build-image
     if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
-    uses: AlmaLinux/atomic-ci/.github/workflows/retag-image.yml@v13
+    uses: AlmaLinux/atomic-ci/.github/workflows/retag-image.yml@v14
     with:
       image: ${{ needs.build-image.outputs.image-ref }}
       digest: ${{ needs.build-image.outputs.digest }}
