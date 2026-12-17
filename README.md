@@ -89,8 +89,13 @@ day at 06:00 UTC, and on demand.
 5. On `main` only, tags it `:latest`, `:10`, the AlmaLinux minor version
    (e.g. `:10.2`), and the image version.
 
-The daily run picks up package updates in the base images even when nothing in
-this repo has changed.
+The daily run picks up packages installed without a pinned version, such as
+Kubernetes patch releases and EPEL packages, which base image updates don't
+bring in. Every new `:latest` makes each node stage it and kured reboot it, so a
+daily build only becomes `:latest` if its installed packages (amd64 or arm64)
+differ from the current `:latest`; otherwise the run stops after the build, and
+its summary says so. Pushes to `main` (including Renovate's merges) and manual
+runs always promote.
 
 ### Signing
 
@@ -114,7 +119,8 @@ Renovate keeps these up to date:
 
 - The base image digests (pinned with `@sha256:`), grouped together and
   scheduled for weekday early mornings (America/Chicago). Digest-only updates
-  merge automatically.
+  merge automatically once the checks pass, and the merge builds the new
+  `:latest`.
 - The Pi 5 kernel image.
 - The Kubernetes minor version and the cilium-cli version, from the
   `# renovate:` comments in the `Containerfile`.
