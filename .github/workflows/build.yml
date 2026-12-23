@@ -4,7 +4,8 @@ name: Build image
 # rechunked so updates only download the layers that changed, pushed with the
 # branch name as tag, and signed if the SIGNING_SECRET cosign key is set.
 # Builds of main are then tagged latest, with the AlmaLinux major and minor
-# versions, and with the image version.
+# versions, and with the image version; scheduled builds only if their
+# packages changed.
 
 on:
   push:
@@ -16,8 +17,13 @@ on:
     paths:
       - "image/**"
       - ".github/workflows/build.yml"
+  # Daily, for packages installed without a pinned version (Kubernetes
+  # patch releases, EPEL), which base image updates don't bring in. Every
+  # new :latest makes each node stage it and kured reboot it, so scheduled
+  # builds are only promoted when their installed packages differ from the
+  # current :latest (check-changes below). Pushes and manual runs always are.
   schedule:
-    - cron: "0 6 * * *" # daily, to pick up base image and package updates
+    - cron: "0 6 * * *"
   workflow_dispatch:
 
 jobs:
@@ -44,10 +50,76 @@ jobs:
       packages: write
       id-token: write
 
+  # Scheduled builds only: compare the installed packages (amd64 and arm64)
+  # with the current :latest, so a rebuild with nothing new in it doesn't
+  # become :latest and reboot every node.
+  check-changes:
+    name: Check for package changes
+    needs: build-image
+    if: github.ref == 'refs/heads/main' && github.event_name == 'schedule'
+    runs-on: ubuntu-latest
+    permissions:
+      packages: read
+    outputs:
+      changed: ${{ steps.compare.outputs.changed }}
+    steps:
+      - name: Set up QEMU (for the arm64 image)
+        uses: docker/setup-qemu-action@v4
+
+      - name: Log in to ghcr.io
+        env:
+          TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          ACTOR: ${{ github.actor }}
+        run: echo "$TOKEN" | podman login ghcr.io -u "$ACTOR" --password-stdin
+
+      - name: Compare installed packages with :latest
+        id: compare
+        env:
+          NEW: ${{ needs.build-image.outputs.image-ref }}@${{ needs.build-image.outputs.digest }}
+          OLD: ghcr.io/${{ github.repository }}:latest
+        shell: bash
+        run: |
+          set -euo pipefail
+          rpms() {
+            # --pull=always: the same ref is run for two architectures, and
+            # podman could otherwise reuse the first one it pulled.
+            podman run --rm --pull=always --arch "$1" --entrypoint '' "$2" \
+              rpm -qa --qf '%{NAME} %{EPOCHNUM}:%{VERSION}-%{RELEASE}.%{ARCH}\n' | sort
+          }
+          changed=false
+          for arch in amd64 arm64; do
+            new=$(rpms "$arch" "$NEW")
+            if ! old=$(rpms "$arch" "$OLD"); then
+              echo "No $arch :latest to compare with; promoting"
+              changed=true
+              continue
+            fi
+            if diff <(echo "$old") <(echo "$new") > "diff-$arch.txt"; then
+              echo "$arch: no package changes"
+            else
+              echo "$arch: packages changed:"
+              cat "diff-$arch.txt"
+              {
+                echo "### $arch package changes"
+                echo '```diff'
+                cat "diff-$arch.txt"
+                echo '```'
+              } >> "$GITHUB_STEP_SUMMARY"
+              changed=true
+            fi
+          done
+          [[ "$changed" == true ]] || echo "No package changes on either architecture; not promoting." >> "$GITHUB_STEP_SUMMARY"
+          echo "changed=$changed" >> "$GITHUB_OUTPUT"
+
   promote-image:
     name: Promote image
-    needs: build-image
-    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+    needs: [build-image, check-changes]
+    # check-changes is skipped for pushes and manual runs, which always
+    # promote; !cancelled() keeps that skip from skipping this job too.
+    if: >-
+      !cancelled() && needs.build-image.result == 'success' &&
+      github.ref == 'refs/heads/main' && github.event_name != 'pull_request' &&
+      (github.event_name != 'schedule' || needs.check-changes.outputs.changed == 'true')
     uses: AlmaLinux/atomic-ci/.github/workflows/retag-image.yml@v13
     with:
       image: ${{ needs.build-image.outputs.image-ref }}

@@ -36,9 +36,20 @@ for line in "${pairs[@]:-}"; do
 done
 
 rpm_list() {
-  local ref="$1"
-  podman run --rm --entrypoint '' "$ref" \
-    rpm -qa --qf '%{NAME} %{VERSION}-%{RELEASE}.%{ARCH}\n' | sort
+  local ref="$1" arch out
+  # The Raspberry Pi base image is arm64-only, and the runner is amd64:
+  # without an explicit --arch, podman fails with "choosing an image from
+  # manifest list". Try amd64 first, then arm64 (run under QEMU).
+  for arch in amd64 arm64; do
+    if out=$(podman run --rm --arch "$arch" --entrypoint '' "$ref" \
+      rpm -qa --qf '%{NAME} %{VERSION}-%{RELEASE}.%{ARCH}\n'); then
+      sort <<<"$out"
+      return 0
+    fi
+    echo "No usable $arch image for $ref; trying the next architecture" >&2
+  done
+  echo "Could not list packages in $ref for amd64 or arm64" >&2
+  return 1
 }
 
 for image in "${!NEW_DIGEST[@]}"; do
