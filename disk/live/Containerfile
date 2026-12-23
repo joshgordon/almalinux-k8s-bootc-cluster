@@ -6,7 +6,7 @@
 #
 # Build with --cap-add sys_admin --security-opt label=disable
 
-FROM quay.io/almalinuxorg/almalinux-bootc:10@sha256:c02700e75fdffaa98c6f3a9994a27effb85a041f80f5dc3ad3bb9dacfca426af
+FROM quay.io/almalinuxorg/almalinux-bootc:10@sha256:4e08a4270ac242591df4d319069f977938a2f387f9d62f34f4f3dac7c43d10e2
 
 # The image the installer installs, and that installed nodes update from
 ARG IMAGE_REF=ghcr.io/joshgordon/almalinux-k8s-bootc-cluster:latest
