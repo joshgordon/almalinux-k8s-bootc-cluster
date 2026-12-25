@@ -48,6 +48,8 @@ On top of the base, both architectures get:
   on a bootc system).
 - **Kernel settings:** `overlay` and `br_netfilter` modules, with bridge
   netfilter and IP forwarding turned on.
+- **Hardware watchdog:** systemd arms it at boot (`RuntimeWatchdogSec`), so a
+  node whose systemd or kernel freezes should reset itself.
 - **Longhorn prerequisites:** iSCSI initiator, NFS client and `cryptsetup`,
   along with the `iscsi_tcp` and `dm_crypt` modules. The image ships without
   `/etc/iscsi/initiatorname.iscsi`; `iscsi-initiatorname-regen.service`
