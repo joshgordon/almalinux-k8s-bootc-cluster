@@ -1,5 +1,5 @@
-FROM quay.io/almalinuxorg/almalinux-bootc:10@sha256:4e08a4270ac242591df4d319069f977938a2f387f9d62f34f4f3dac7c43d10e2 AS base-amd64
-FROM quay.io/almalinuxorg/almalinux-bootc-rpi:10@sha256:b34dc3a20470c9fd0ad82ff538e73cdc3c2f3480252f0495613892fe3c2198be AS rpi-raw
+FROM quay.io/almalinuxorg/almalinux-bootc:10@sha256:1006130a05d9cee08e07d25bebeacdd708d1f94281f09f7a1211436fe520cfcf AS base-amd64
+FROM quay.io/almalinuxorg/almalinux-bootc-rpi:10@sha256:0eedbd7674fd9dfffe7ec47dc1a8a9042f4fa121341615db28e524a50381d343 AS rpi-raw
 
 # pre-built BCM2712 kernel RPMs — see github.com/joshgordon/almalinux-rpi5-kernel
 FROM ghcr.io/joshgordon/almalinux-rpi5-kernel:latest@sha256:cf7ea047bda45ab51df7297371dbba3164fff9a83db9b712d48be0ffee9830db AS kbuild
